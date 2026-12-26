@@ -43,20 +43,7 @@ namespace Examen2
                     cboSocio.SelectedIndex = -1;
                 }
 
-                // Cargar Libros
-                using (MySqlConnection conectar = con.GetConexion())
-                {
-                    string sqlLibro = "SELECT id_libro, CONCAT(titulo, ' - ', autor) AS titulo_autor FROM libro WHERE disponible = 1";
-                    MySqlDataAdapter daLibro = new MySqlDataAdapter(sqlLibro, conectar);
-                    DataTable dtLibro = new DataTable();
-                    daLibro.Fill(dtLibro);
-
-                    cboLibro.DataSource = dtLibro;
-                    cboLibro.DisplayMember = "titulo_autor";
-                    cboLibro.ValueMember = "id_libro";
-                    cboLibro.SelectedIndex = -1;
-                }
-
+                CargarLibrosDisponibles();
                 ActualizarTablaLibros();
             }
             catch (Exception ex)
@@ -64,6 +51,23 @@ namespace Examen2
                 MessageBox.Show("Error de conexión o carga: " + ex.Message);
             }
         }
+
+        private void CargarLibrosDisponibles()
+        {
+            using (MySqlConnection conectar = new Conexion().GetConexion())
+            {
+                string sqlLibro = "SELECT id_libro, CONCAT(titulo, ' - ', autor) AS titulo_autor FROM libro WHERE disponible = 1";
+                MySqlDataAdapter daLibro = new MySqlDataAdapter(sqlLibro, conectar);
+                DataTable dtLibro = new DataTable();
+                daLibro.Fill(dtLibro);
+
+                cboLibro.DataSource = dtLibro;
+                cboLibro.DisplayMember = "titulo_autor";
+                cboLibro.ValueMember = "id_libro";
+                cboLibro.SelectedIndex = -1;
+            }
+        }
+
         public void ActualizarTablaLibros()
         {
             try
@@ -90,23 +94,53 @@ namespace Examen2
             {
                 MessageBox.Show("Selecciona socio y libro"); return;
             }
-            string sql = "INSERT INTO prestamo_libro (id_socio, id_libro, fecha_inicio, fecha_limite) VALUES (@s, @l, @i, @lim)";
-            using (MySqlConnection con = new Conexion().GetConexion())
+            if (dtpLimite.Value.Date < dtpInicio.Value.Date)
             {
-                MySqlCommand cmd = new MySqlCommand(sql, con);
-                cmd.Parameters.AddWithValue("@s", cboSocio.SelectedValue);
-                cmd.Parameters.AddWithValue("@l", cboLibro.SelectedValue);
-                cmd.Parameters.AddWithValue("@i", dtpInicio.Value);
-                cmd.Parameters.AddWithValue("@lim", dtpLimite.Value);
-                con.Open(); cmd.ExecuteNonQuery();
+                MessageBox.Show("La fecha límite no puede ser antes de la fecha de inicio"); return;
+            }
+
+            try
+            {
+                using (MySqlConnection con = new Conexion().GetConexion())
+                {
+                    con.Open();
+                    // Los dos cambios se guardan juntos. Si algo falla, no se guarda ninguno.
+                    using MySqlTransaction transaccion = con.BeginTransaction();
+
+                    // Solo aparta el libro si sigue disponible, por si otra persona lo prestó antes
+                    MySqlCommand apartar = new MySqlCommand(
+                        "UPDATE libro SET disponible = 0 WHERE id_libro = @l AND disponible = 1", con, transaccion);
+                    apartar.Parameters.AddWithValue("@l", cboLibro.SelectedValue);
+                    if (apartar.ExecuteNonQuery() == 0)
+                    {
+                        MessageBox.Show("Ese libro ya no está disponible");
+                        return;
+                    }
+
+                    MySqlCommand prestar = new MySqlCommand(
+                        "INSERT INTO prestamo_libro (id_socio, id_libro, fecha_inicio, fecha_limite) VALUES (@s, @l, @i, @lim)",
+                        con, transaccion);
+                    prestar.Parameters.AddWithValue("@s", cboSocio.SelectedValue);
+                    prestar.Parameters.AddWithValue("@l", cboLibro.SelectedValue);
+                    prestar.Parameters.AddWithValue("@i", dtpInicio.Value.Date);
+                    prestar.Parameters.AddWithValue("@lim", dtpLimite.Value.Date);
+                    prestar.ExecuteNonQuery();
+
+                    transaccion.Commit();
+                }
                 MessageBox.Show("¡Préstamo Registrado!");
+                CargarLibrosDisponibles();
                 ActualizarTablaLibros(); // pra que salga 'No disponible'
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Error al guardar el préstamo: " + ex.Message);
             }
         }
 
         private void btnReporte_Click(object sender, EventArgs e)
         {
-            string sql = "SELECT s.nombre, l.titulo, p.fecha_limite, DATEDIFF(p.fecha_limite, CURDATE()) AS dias_restantes " +
+            string sql = "SELECT p.id_libro, s.nombre, l.titulo, p.fecha_limite, DATEDIFF(p.fecha_limite, CURDATE()) AS dias_restantes " +
                  "FROM prestamo_libro p JOIN socio s ON p.id_socio = s.id_socio " +
                  "JOIN libro l ON p.id_libro = l.id_libro WHERE p.devuelto = 0";
             using (MySqlConnection con = new Conexion().GetConexion())
@@ -115,6 +149,7 @@ namespace Examen2
                 DataTable dt = new DataTable();
                 da.Fill(dt);
                 dgvReporte.DataSource = dt;
+                dgvReporte.Columns["id_libro"].Visible = false;
             }
         }
 
@@ -140,6 +175,7 @@ namespace Examen2
             }
 
             // obtenemos el ID del libro de la fila seleccionada
+            object idLibro = dgvReporte.CurrentRow.Cells["id_libro"].Value;
             string libroTitulo = dgvReporte.CurrentRow.Cells["titulo"].Value.ToString();
 
             try
@@ -147,25 +183,28 @@ namespace Examen2
                 using (MySqlConnection con = new Conexion().GetConexion())
                 {
                     con.Open();
-                    // marcamos el préstamo como devuelto (asumiendo que buscan por el título)
-                    string sqlUpdatePrestamo = "UPDATE prestamo_libro p JOIN libro l ON p.id_libro = l.id_libro " +
-                                               "SET p.devuelto = 1 WHERE l.titulo = @titulo AND p.devuelto = 0";
+                    using MySqlTransaction transaccion = con.BeginTransaction();
+
+                    // marcamos el préstamo como devuelto
+                    string sqlUpdatePrestamo = "UPDATE prestamo_libro SET devuelto = 1 WHERE id_libro = @libro AND devuelto = 0";
 
                     // ponemos el libro disponible de nuevo
-                    string sqlUpdateLibro = "UPDATE libro SET disponible = 1 WHERE titulo = @titulo";
+                    string sqlUpdateLibro = "UPDATE libro SET disponible = 1 WHERE id_libro = @libro";
 
-                    MySqlCommand cmd1 = new MySqlCommand(sqlUpdatePrestamo, con);
-                    cmd1.Parameters.AddWithValue("@titulo", libroTitulo);
+                    MySqlCommand cmd1 = new MySqlCommand(sqlUpdatePrestamo, con, transaccion);
+                    cmd1.Parameters.AddWithValue("@libro", idLibro);
                     cmd1.ExecuteNonQuery();
 
-                    MySqlCommand cmd2 = new MySqlCommand(sqlUpdateLibro, con);
-                    cmd2.Parameters.AddWithValue("@titulo", libroTitulo);
+                    MySqlCommand cmd2 = new MySqlCommand(sqlUpdateLibro, con, transaccion);
+                    cmd2.Parameters.AddWithValue("@libro", idLibro);
                     cmd2.ExecuteNonQuery();
+                    transaccion.Commit();
 
                     MessageBox.Show("Libro '" + libroTitulo + "' devuelto con éxito.");
 
                     // actualizamos ambas tablas para ver los cambios
                     btnReporte_Click(null, null);
+                    CargarLibrosDisponibles();
                     ActualizarTablaLibros();
                 }
             }

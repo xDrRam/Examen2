@@ -5,7 +5,11 @@ namespace Examen2
 {
     public class Conexion
     {
-        private string cadena = "server=192.168.1.9;port=3307;user=root;password=ramouyed;database=db_biblioteca;";
+        // La contraseña no va en el código. Se lee de una variable de entorno (ver README.md).
+        private readonly string cadena =
+            Environment.GetEnvironmentVariable("BIBLIOTECA_DB")
+            ?? throw new InvalidOperationException("Falta la variable de entorno BIBLIOTECA_DB. Revisa README.md.");
+
         public MySqlConnection GetConexion()
         {
             return new MySqlConnection(cadena);
